@@ -31,9 +31,26 @@ _PRESET = {
 _YOLO_CACHE = {}
 
 
+def _ensure_ultralytics():
+    try:
+        import ultralytics
+    except ImportError:
+        import subprocess
+        import sys
+
+        print("[小脸涂抹] ultralytics 未安装，自动安装中（华为镜像源）...")
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "ultralytics",
+            "-i", "https://mirrors.huaweicloud.com/repository/pypi/simple",
+            "--trusted-host", "mirrors.huaweicloud.com",
+        ])
+        print("[小脸涂抹] ultralytics 安装完成")
+
+
 def _load_yolo(model_path):
     key = os.path.abspath(model_path)
     if key not in _YOLO_CACHE:
+        _ensure_ultralytics()
         from ultralytics import YOLO
 
         _YOLO_CACHE.clear()
