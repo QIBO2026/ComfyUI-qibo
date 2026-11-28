@@ -11,9 +11,7 @@
  */
 import { app } from "/scripts/app.js";
 
-// ========== 分块上传开关（代码级默认值，改 true 即开启） ==========
-const CHUNKED_UPLOAD_ENABLED = false;
-// ==================================================================
+const CHUNKED_UPLOAD_ENABLED = true;
 
 const CHUNK_SIZE = 512 * 1024;
 const THRESHOLD = 1024 * 1024;
@@ -249,7 +247,7 @@ app.registerExtension({
             _interceptorsInstalled = true;
         }
 
-        _createToggleBtn(enabled);
+
         console.log(`[QIBO] 分块上传扩展已加载（当前: ${enabled ? "开启" : "关闭"}）`);
     },
 });

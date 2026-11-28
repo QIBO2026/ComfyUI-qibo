@@ -7,14 +7,17 @@
 二采"的工作流，预览与成片严格同轨迹（不是两次独立生成的近似复现）：
 
 - QIBO_H3_SELFLIFT_PASS1（一采·低清接力预览）
-  按原版跑低清前缀 + lift（含 re-noise 与 Euler 边界重建），输出：
-  ① preview_latent：lift 后的干净端点（视频流 + 音频流，空间约定与原版输出一致），
-     直接接 VAEDecode / VAEDecodeAudio → VHS_VideoCombine 即得预览视频；
-  ② relay_latent：半程接力状态（samples 为 inverse_noise_scaling + process_latent_out
-     后的 resume latent，dict 内携带剩余 sigma 调度、seed、总步数等元数据）。
+  在低分辨率画布完成前 transition_step 步去噪，输出：
+  ① preview_latent：低清干净端点 x0（视频流 + 音频流，模型空间），
+     直接接 VAEDecode / VAEDecodeAudio → VHS_VideoCombine 即得低清预览视频；
+  ② relay_latent：低清干净端点 x0 + 音频 transition state + 接力元数据
+     （dict 内携带剩余 sigma 调度、seed、低清/原始分辨率 shape、sigma_k/sigma_next 等）。
+     二采负责 latent 放大（lift）+ re-noise + Euler 重建 + 全分辨率收尾。
 - QIBO_H3_SELFLIFT_PASS2（二采·高清成片）
-  从 relay_latent 以零噪声按剩余 sigma 在全分辨率继续 Euler 收尾，
+  从 relay_latent 读取低清干净端点，做 latent 放大（lift，可选倍数）+ re-noise +
+  Euler 重建，然后以零噪声按剩余 sigma 在全分辨率继续 Euler 收尾，
   输出与原版 SelfLiftH3Sampler 同 seed 下逐位一致的成片 latent。
+  二采支持 latent_upscale_scale 参数选择放大倍数（1.0=原始目标分辨率，2.0=双倍，等等）。
 
 接力数学与原版逐位一致（同 seed 确定性）：
 - 低清前缀噪声 = prepare_noise(低清latent, seed)；
@@ -53,7 +56,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 _CATEGORY = "QIBO"
 
 _RELAY_KEY = "qibo_selflift_relay"
-_RELAY_VERSION = 1
+_RELAY_VERSION = 2
 
 
 # --------------------------------------------------------------------------
@@ -209,23 +212,16 @@ def _final_result(out, template):
 
 
 # --------------------------------------------------------------------------
-# 一采：低清前缀 + lift + 交接（原版 progressive_sample 在交接点切开的精确复刻）
+# 一采：低清去噪前缀（不做 lift，输出低清 x0 + 接力元数据）
 # --------------------------------------------------------------------------
-def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-                 transition_step, lowres_scale, rho, w_min, w_max, latent_upsample="nearest",
-                 latent_lifter=None, highres_tiling=False, model_hires=None):
+def relay_stage1(model, positive, negative, latent_image, sampler, sigmas, seed, cfg,
+                 transition_step, lowres_scale):
     _validate_schedule(sigmas, transition_step)
     if sigmas.numel() < 2:
         raise ValueError("QIBO H3 一采: sigmas 至少需要 2 个元素（1 步）")
     if not 0.25 <= lowres_scale <= 1.0:
         raise ValueError("QIBO H3 一采: lowres_scale 必须在 0.25~1.0")
-    if not 0.0 <= rho <= 1.0:
-        raise ValueError("QIBO H3 一采: rho 必须在 0~1")
-    if not 0.0 <= w_min <= w_max <= 1.0:
-        raise ValueError("QIBO H3 一采: 权重需满足 0 <= w_min <= w_max <= 1")
     noise_mask = _validate_latent_input(latent_image)
-    if highres_tiling and noise_mask is not None:
-        raise ValueError("QIBO H3 一采: noise_mask 与 highres_tiling 不兼容")
 
     model_sampling = model.get_model_object("model_sampling")
     _validate_sampling(model_sampling, sampler)
@@ -233,8 +229,6 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
     streams, nested = _streams(comfy.sample.fix_empty_latent_channels(
         model, latent_image["samples"], latent_image.get("downscale_ratio_spacial", None),
         latent_image.get("downscale_ratio_temporal", None)))
-    hires_base = model_hires if model_hires is not None else model
-    high_model = h3_tiling.tiled_model(hires_base, [tuple(stream.shape) for stream in streams]) if highres_tiling else hires_base
     video = streams[0].ndim == 5
     if video:
         b, c, t, H, W = streams[0].shape
@@ -244,13 +238,12 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
     h = max(2, round(H * lowres_scale / 2) * 2)
     w = max(2, round(W * lowres_scale / 2) * 2)
     low_shape = (b, c, t, h, w) if video else (b, c, h, w)
+    high_shape = (b, c, t, H, W) if video else (b, c, H, W)
     logging.info("[QIBO H3 一采] low_latent=%s target_latent=%s low_nfe=%d high_nfe(留给二采)=%d "
-                 "sigma_低清末步=%.8g sigma_交接=%.8g rho=%.4f weights=(%.4f, %.4f) cfg=%.4f mask=%s hires_model=%s",
-                 low_shape, tuple(streams[0].shape), transition_step, sigmas.numel() - 1 - transition_step,
+                 "sigma_低清末步=%.8g sigma_交接=%.8g cfg=%.4f mask=%s",
+                 low_shape, high_shape, transition_step, sigmas.numel() - 1 - transition_step,
                  sigmas[transition_step - 1].item(), sigmas[transition_step].item(),
-                 rho, w_min, w_max, cfg,
-                 "无" if noise_mask is None else str(tuple(noise_mask.shape)),
-                 "自定义" if model_hires is not None else "同模型")
+                 cfg, "无" if noise_mask is None else str(tuple(noise_mask.shape)))
 
     device = comfy.model_management.intermediate_device()
     source_video = streams[0].to(device)
@@ -280,7 +273,7 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
         low_video = torch.nn.functional.interpolate(
             source_video.float(), size=(h, w), mode="bilinear", align_corners=False
         ).to(dtype=source_video.dtype)
-    m_full = m_low = None
+    m_low = None
     if noise_mask is not None:
         if video and noise_mask.shape[2] == 1 and t > 1:
             m_full = noise_mask.expand(b, 1, t, H, W)
@@ -295,10 +288,8 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
                 m_full.float(), size=(h, w), mode="bilinear", align_corners=False)
         m_low = m_low.clamp(0.0, 1.0)
     low_anchor = low_video
-    video_anchor = source_video
     low_latent = _pack([low_video] + audio_streams, nested)
     low_model = masked_model(model, low_anchor, m_low)
-    high_model = masked_model(high_model, video_anchor, m_full)
     del source_video, low_video
     del streams
     noise_low = comfy.sample.prepare_noise(low_latent, seed, latent_image.get("batch_index", None))
@@ -340,8 +331,7 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
         del preview_x0
         return result
 
-    resolution_scale = (getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
-                        if video else getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1))
+    resolution_scale = getattr(model.get_model_object("latent_format"), "spatial_downscale_ratio", 1)
     low_timer = _StageTimer("qibo_low_resolution", low_model.load_device, (h, w), resolution_scale)
     log_memory("qibo low_resolution start", low_model.load_device)
     comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
@@ -358,52 +348,16 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
     x0_streams, _ = _streams(transition.pop("x0"))
     sigma_k = sigmas[transition_step - 1]
     sigma_next = sigmas[transition_step]
-    auxiliary_next = [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
-                      for state, denoised in zip(low_streams[1:], x0_streams[1:])]
-    latent_format = model.get_model_object("latent_format")
-    z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
-    del low_latent, noise_low, low_streams, positive_low, negative_low
-    # 注意：x0_streams 保留（音频流要进预览 latent）
 
-    need_pix = rho > 0.0 and w_max > 0.0
-    need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
-    z_lat_vae, z_pix_vae = selflift.paired_lifts(
-        z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
-        need_lat=need_lat, need_pix=need_pix)
-    z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
-    z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
-    z0_high = selflift.artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=m_full)
-    if m_full is not None:
-        m_cast = m_full.to(device=z0_high.device, dtype=z0_high.dtype)
-        z0_high = z0_high * m_cast + video_anchor * (1.0 - m_cast)
-    z0_high = z0_high.to(device)
-    del z0_low_vae, z_lat_vae, z_pix_vae, z_lat, z_pix
-
-    # 预览 latent：lift 后的干净端点（视频流）+ 一采的干净音频流。
-    # 空间约定与原版节点输出一致（sigma=0 状态空间），VAEDecode/VAEDecodeAudio 直接解码。
-    audio_x0 = [s.to(device) for s in x0_streams[1:]]
-    del x0_streams
-    preview_samples = _pack([z0_high] + audio_x0, nested).to(
+    preview_samples = _pack(x0_streams, nested).to(
         device=comfy.model_management.intermediate_device(),
         dtype=comfy.model_management.intermediate_dtype())
-
-    # 接力状态：与原版完全相同的 re-noise（seed+1）+ Euler 边界重建
-    transition_timer = _StageTimer("qibo_transition", model.load_device, (H, W), resolution_scale)
-    video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64),
-                                             latent_image.get("batch_index", None)).to(z0_high)
-    video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
-    next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
-    del z0_high, video_noise, video_state, auxiliary_next
-    resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
-    resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
-    del next_streams, resume_streams
-    transition_timer.finish()
 
     preview_latent = latent_image.copy()
     preview_latent["samples"] = preview_samples
 
     relay = latent_image.copy()
-    relay["samples"] = resume_latent
+    relay["samples"] = preview_samples
     relay[_RELAY_KEY] = {
         "version": _RELAY_VERSION,
         "sigmas_rest": sigmas[transition_step:].detach().to("cpu").clone(),
@@ -415,45 +369,173 @@ def relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, 
         "lowres_scale": float(lowres_scale),
         "sigma_k": float(sigma_k.item()),
         "sigma_next": float(sigma_next.item()),
+        "low_shape": low_shape,
+        "high_shape": high_shape,
+        "video": bool(video),
+        "audio_states": [s.detach().to("cpu", copy=True) for s in low_streams[1:]],
+        "noise_mask": noise_mask.detach().to("cpu", copy=True) if noise_mask is not None else None,
+        "batch_index": latent_image.get("batch_index", None),
     }
+
+    del low_latent, noise_low, low_streams, positive_low, negative_low
+
     log_memory("qibo relay ready", model.load_device)
     return preview_latent, relay
 
 
 # --------------------------------------------------------------------------
-# 二采：全分辨率剩余调度收尾（原版 high_resolution 段的精确复刻）
+# 二采：lift 放大 + re-noise + Euler 重建 + 全分辨率收尾
 # --------------------------------------------------------------------------
-def relay_stage2(model, positive, negative, relay, sampler, cfg,
-                 model_hires=None, highres_tiling=False):
+def relay_stage2(model, positive, negative, vae, relay, sampler, cfg,
+                 rho, w_min, w_max, upscaler_model, latent_upscale_scale,
+                 model_hires=None, highres_tiling=False, anchor_latent=None):
     meta = relay.get(_RELAY_KEY)
     if not isinstance(meta, dict) or meta.get("version") != _RELAY_VERSION or "sigmas_rest" not in meta:
         raise ValueError(
-            "QIBO H3 二采: 输入 latent 缺少接力元数据。relay_latent 输入必须连到"
-            "「QIBO H3 一采·低清接力预览」的 relay_latent 输出（直连即可，中间不要经过会"
-            "重建 latent dict 的节点）。若要跑原版单节点流程请直接用 SelfLiftH3Sampler。")
+            "QIBO H3 二采: 输入 latent 缺少接力元数据或版本不兼容（当前 v{}）。"
+            "relay_latent 输入必须连到「QIBO H3 一采·低清接力预览」的 relay_latent 输出"
+            "（直连即可，中间不要经过会重建 latent dict 的节点）。".format(_RELAY_VERSION))
 
     sigmas_rest = meta["sigmas_rest"]
     _validate_relay_schedule(sigmas_rest)
     seed = int(meta["seed"])
     transition_step = int(meta["transition_step"])
     total_steps = int(meta["total_steps"])
+    sigma_k_val = float(meta["sigma_k"])
+    sigma_next_val = float(meta["sigma_next"])
+    low_shape = meta["low_shape"]
+    high_shape = meta["high_shape"]
+    video = meta["video"]
+    nested = meta["nested"]
+    audio_states = meta["audio_states"]
+    noise_mask = meta["noise_mask"]
+    batch_index = meta.get("batch_index", None)
 
     model_sampling = model.get_model_object("model_sampling")
     _validate_sampling(model_sampling, sampler)
 
-    streams, nested = _streams(relay["samples"])
-    hires_base = model_hires if model_hires is not None else model
-    high_model = h3_tiling.tiled_model(hires_base, [tuple(stream.shape) for stream in streams]) if highres_tiling else hires_base
+    if not 0.5 <= latent_upscale_scale <= 4.0:
+        raise ValueError("QIBO H3 二采: latent_upscale_scale 必须在 0.5~4.0")
+    if rho == 0.0 and upscaler_model == "none":
+        raise ValueError(
+            "QIBO H3 二采: rho=0 且 upscaler_model=none 时既无 SelfLift-zero 修正也无外部放大，"
+            "请选择 rho>0 或指定外部 H3 放大器。")
 
-    logging.info("[QIBO H3 二采] resume_latent=%s 剩余步数=%d 总步数=%d transition_step=%d "
-                 "seed=%d cfg=%.4f tiling=%s hires_model=%s",
-                 tuple(streams[0].shape), sigmas_rest.numel() - 1, total_steps,
-                 transition_step, seed, cfg, highres_tiling,
+    x0_streams, _ = _streams(relay["samples"])
+
+    if video:
+        b, c, t, H_orig, W_orig = high_shape
+    else:
+        b, c, H_orig, W_orig = high_shape
+        t = None
+    H = max(2, round(H_orig * latent_upscale_scale / 2) * 2)
+    W = max(2, round(W_orig * latent_upscale_scale / 2) * 2)
+
+    device = comfy.model_management.intermediate_device()
+    sigma_k = torch.tensor(sigma_k_val, device=device)
+    sigma_next = torch.tensor(sigma_next_val, device=device)
+
+    logging.info("[QIBO H3 二采] low_x0=%s target_latent=%s 剩余步数=%d 总步数=%d "
+                 "transition_step=%d seed=%d cfg=%.4f upscale=%.2f rho=%.4f weights=(%.4f,%.4f) "
+                 "upscaler=%s tiling=%s hires_model=%s",
+                 low_shape, (b, c, t, H, W) if video else (b, c, H, W),
+                 sigmas_rest.numel() - 1, total_steps, transition_step, seed, cfg,
+                 latent_upscale_scale, rho, w_min, w_max, upscaler_model, highres_tiling,
                  "自定义" if model_hires is not None else "同模型")
 
-    resume_noise = _pack([torch.zeros_like(s) for s in streams], nested)
+    lifter = None
+    if upscaler_model != "none":
+        if rho > 0.0 and w_max > 0.0:
+            logging.warning("QIBO H3 二采: rho>0 且使用外部放大器为混合实验；upscaler_model=none 才是论文的 SelfLift-zero 路线")
+        lifter = lambda z, hw: h3_upscaler.learned_latent_lift(z, hw, upscaler_model, force_unload=True)
+
+    latent_format = model.get_model_object("latent_format")
+    z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
+
+    need_pix = rho > 0.0 and w_max > 0.0
+    need_lat = not (rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0)
+    z_lat_vae, z_pix_vae = selflift.paired_lifts(
+        z0_low_vae, vae, (H, W), "nearest", lifter,
+        need_lat=need_lat, need_pix=need_pix)
+    z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
+    z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
+    del z0_low_vae, z_lat_vae, z_pix_vae
+
+    m_full = None
+    anchor_video = None
+    if noise_mask is not None:
+        if anchor_latent is None:
+            raise ValueError(
+                "QIBO H3 二采: 接力包含 noise_mask（一采使用了 inpainting），"
+                "二采需要 anchor_latent 输入（连到原始 latent_image）用于 mask 混合。")
+        anchor_streams, _ = _streams(anchor_latent["samples"])
+        anchor_video = anchor_streams[0].to(device)
+        if tuple(anchor_video.shape[-2:]) != (H, W):
+            if video:
+                anchor_video = torch.nn.functional.interpolate(
+                    anchor_video.float(), size=(t, H, W), mode="trilinear", align_corners=False
+                ).to(anchor_video.dtype)
+            else:
+                anchor_video = torch.nn.functional.interpolate(
+                    anchor_video.float(), size=(H, W), mode="bilinear", align_corners=False
+                ).to(anchor_video.dtype)
+        noise_mask = noise_mask.to(device)
+        if video:
+            if noise_mask.ndim == 3:
+                noise_mask = noise_mask[:, None]
+            if noise_mask.ndim == 4:
+                noise_mask = noise_mask[:, :, None]
+            if noise_mask.shape[2] == 1 and t > 1:
+                m_full = noise_mask.expand(b, 1, t, H, W)
+            else:
+                m_full = noise_mask
+            if tuple(m_full.shape[-2:]) != (H, W):
+                m_full = torch.nn.functional.interpolate(
+                    m_full.reshape(b * t, 1, m_full.shape[-2], m_full.shape[-1]).float(),
+                    size=(H, W), mode="bilinear", align_corners=False
+                ).reshape(b, 1, t, H, W)
+        else:
+            if noise_mask.ndim == 3:
+                noise_mask = noise_mask[:, None]
+            m_full = noise_mask
+            if tuple(m_full.shape[-2:]) != (H, W):
+                m_full = torch.nn.functional.interpolate(
+                    m_full.float(), size=(H, W), mode="bilinear", align_corners=False
+                )
+        m_full = m_full.clamp(0.0, 1.0).to(device)
+
+    z0_high = selflift.artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=m_full)
+    if m_full is not None:
+        m_cast = m_full.to(device=z0_high.device, dtype=z0_high.dtype)
+        z0_high = z0_high * m_cast + anchor_video * (1.0 - m_cast)
+    z0_high = z0_high.to(device)
+    del z_lat, z_pix, anchor_video
+
+    auxiliary_next = [_euler_step(state.to(device), denoised.to(device), sigma_k, sigma_next)
+                      for state, denoised in zip(audio_states, x0_streams[1:])]
+
+    video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64), batch_index).to(z0_high)
+    video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
+    next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
+    del z0_high, video_noise, video_state, auxiliary_next
+    resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
+    resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+    del resume_streams
+
+    hires_base = model_hires if model_hires is not None else model
+    high_model = h3_tiling.tiled_model(hires_base, [tuple(s.shape) for s in next_streams]) if highres_tiling else hires_base
+
+    relay_for_sample = relay.copy()
+    relay_for_sample.pop(_RELAY_KEY, None)
+    relay_for_sample["samples"] = resume_latent
+
+    resume_noise = _pack([torch.zeros_like(s) for s in next_streams], nested)
     callback = latent_preview.prepare_callback(model, total_steps)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
+
+    if video and latent_upscale_scale != 1.0:
+        positive = _resize_keyframes(positive, H, W)
+        negative = _resize_keyframes(negative, H, W)
 
     high_evaluations = 0
 
@@ -467,7 +549,7 @@ def relay_stage2(model, positive, negative, relay, sampler, cfg,
 
     out = comfy.samplers.sample(high_model, resume_noise, positive, negative, cfg, model.load_device,
                                 sampler, sigmas_rest, high_model.model_options,
-                                latent_image=relay["samples"], callback=callback_high,
+                                latent_image=relay_for_sample["samples"], callback=callback_high,
                                 disable_pbar=disable_pbar, seed=seed)
     if high_evaluations != sigmas_rest.numel() - 1:
         raise RuntimeError("QIBO H3 二采: 高分辨率评估数 {} != 剩余步数 {}".format(
@@ -480,7 +562,7 @@ def relay_stage2(model, positive, negative, relay, sampler, cfg,
     except Exception:
         pass
 
-    return _final_result(out, relay)
+    return _final_result(out, relay_for_sample)
 
 
 class _StageTimer:
@@ -494,7 +576,6 @@ class _StageTimer:
         import time
         self._time = time.perf_counter
         self.started = self.previous = self._now()
-        logging.info("[QIBO H3 timing] %s start", stage)
 
     def _now(self):
         if self.synchronize:
@@ -515,7 +596,7 @@ class _StageTimer:
 # 节点定义
 # --------------------------------------------------------------------------
 class QBH3SelfLiftPass1:
-    """一采：低清去噪前缀 + latent 放大，输出预览 latent 与接力 latent。"""
+    """一采：低清去噪前缀，输出预览 latent 与接力 latent。"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -523,7 +604,6 @@ class QBH3SelfLiftPass1:
             "model": ("MODEL", {"tooltip": "H3 模型（与原版 SelfLiftH3Sampler 相同的 model 输入）"}),
             "positive": ("CONDITIONING", {"tooltip": "正向条件（ReferenceToVideo 输出）"}),
             "negative": ("CONDITIONING", {"tooltip": "负向条件"}),
-            "vae": ("VAE", {"tooltip": "视频 VAE（lift 与预览解码用）"}),
             "latent_image": ("LATENT", {"tooltip": "目标分辨率 H3 AV latent（ReferenceToVideo 构建），定义尺寸与时长"}),
             "sampler": ("SAMPLER", {"tooltip": "仅支持标准 Euler（KSamplerSelect 选 euler）"}),
             "sigmas": ("SIGMAS", {"tooltip": "完整 sigma 调度（BasicScheduler 输出，与原版一致）"}),
@@ -534,15 +614,6 @@ class QBH3SelfLiftPass1:
                                         "tooltip": "低分辨率去噪评估步数（与原版一致）"}),
             "lowres_scale": ("FLOAT", {"default": 0.6, "min": 0.25, "max": 1.0, "step": 0.05,
                                        "tooltip": "低清前缀相对目标分辨率的空间缩放"}),
-            "rho": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
-                              "tooltip": "像素锚点修正比例。0=纯外部 latent 放大器（原工作流默认）"}),
-            "w_min": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
-            "w_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-            "upscaler_model": _upscaler_input(),
-        }, "optional": {
-            "model_hires": ("MODEL", {"tooltip": "可选：高清段用不同模型/LoRA（一采始终用 model）"}),
-            "highres_tiling": ("BOOLEAN", {"default": False, "label_on": "高分辨率分块：开启", "label_off": "高分辨率分块：关闭"}),
-            "upscaler_unload": ("BOOLEAN", {"default": True, "label_on": "放大后卸载：开启", "label_off": "放大后卸载：关闭"}),
         }}
 
     RETURN_TYPES = ("LATENT", "LATENT")
@@ -550,35 +621,22 @@ class QBH3SelfLiftPass1:
     FUNCTION = "sample"
     CATEGORY = _CATEGORY
     DESCRIPTION = (
-        "QIBO H3 一采（SelfLift 接力版）：先在低分辨率画布完成前 transition_step 步去噪，"
-        "再把干净端点 latent 放大到目标分辨率。输出 preview_latent（可解码出预览视频，"
-        "画面逻辑/人物已定）与 relay_latent（半程接力状态）。"
+        "QIBO H3 一采（SelfLift 接力版）：在低分辨率画布完成前 transition_step 步去噪，"
+        "输出 preview_latent（低清干净端点，可解码出低清预览视频）与 relay_latent（低清干净端点"
+        "+ 音频 transition state + 接力元数据）。"
         "预览满意后，把 relay_latent 接「QIBO H3 二采·高清成片」即可得到与预览同轨迹的成片。"
         "与原版 SelfLiftH3Sampler 同 seed 逐位一致。"
     )
 
-    def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-               transition_step, lowres_scale, rho, w_min, w_max, upscaler_model,
-               model_hires=None, highres_tiling=False, upscaler_unload=True):
-        if rho == 0.0 and upscaler_model == "none":
-            raise ValueError(
-                "QIBO H3 一采: rho=0 且 upscaler_model=none 时既无 SelfLift-zero 修正也无外部放大，"
-                "请选择 rho>0 或指定外部 H3 放大器。")
-        lifter = None
-        if upscaler_model != "none":
-            if rho > 0.0 and w_max > 0.0:
-                logging.warning("QIBO H3 一采: rho>0 且使用外部放大器为混合实验；upscaler_model=none 才是论文的 SelfLift-zero 路线")
-            lifter = lambda z, hw: h3_upscaler.learned_latent_lift(z, hw, upscaler_model, force_unload=upscaler_unload)
-        preview, relay = relay_stage1(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-                                      int(transition_step), float(lowres_scale), float(rho),
-                                      float(w_min), float(w_max), "nearest",
-                                      latent_lifter=lifter, highres_tiling=highres_tiling,
-                                      model_hires=model_hires)
+    def sample(self, model, positive, negative, latent_image, sampler, sigmas, seed, cfg,
+               transition_step, lowres_scale):
+        preview, relay = relay_stage1(model, positive, negative, latent_image, sampler, sigmas, seed, cfg,
+                                      int(transition_step), float(lowres_scale))
         return (preview, relay)
 
 
 class QBH3SelfLiftPass2:
-    """二采：从一采接力 latent 以零噪声按剩余 sigma 在全分辨率收尾。"""
+    """二采：从一采接力 latent 做 lift 放大 + re-noise + Euler 重建 + 全分辨率收尾。"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -586,14 +644,22 @@ class QBH3SelfLiftPass2:
             "model": ("MODEL", {"tooltip": "H3 模型（与一采相同；如一采用了 model_hires 则这里接同一个 hires 模型）"}),
             "positive": ("CONDITIONING", {"tooltip": "正向条件（与一采同源，目标分辨率原样条件）"}),
             "negative": ("CONDITIONING", {"tooltip": "负向条件"}),
-            "vae": ("VAE", {"tooltip": "视频 VAE（tiling 时需要；一般仍接同一 VAE）"}),
+            "vae": ("VAE", {"tooltip": "视频 VAE（lift 放大用）"}),
             "sampler": ("SAMPLER", {"tooltip": "仅支持标准 Euler（与一采同一个 KSamplerSelect）"}),
             "relay_latent": ("LATENT", {"tooltip": "必须连「QIBO H3 一采·低清接力预览」的 relay_latent 输出"}),
             "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01,
                               "tooltip": "与一采保持一致（接力包内记录了一采 cfg，可对照）"}),
+            "rho": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
+                              "tooltip": "像素锚点修正比例。0=纯外部 latent 放大器（原工作流默认）"}),
+            "w_min": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+            "w_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            "upscaler_model": _upscaler_input(),
+            "latent_upscale_scale": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 4.0, "step": 0.05,
+                                                "tooltip": "潜空间放大倍数（相对原始目标分辨率）。1.0=原始目标分辨率，2.0=双倍分辨率，0.5=缩小一半"}),
         }, "optional": {
-            "model_hires": ("MODEL", {"tooltip": "可选：与一采的 model_hires 保持一致"}),
+            "model_hires": ("MODEL", {"tooltip": "可选：高清段用不同模型/LoRA（一采始终用 model）"}),
             "highres_tiling": ("BOOLEAN", {"default": False, "label_on": "高分辨率分块：开启", "label_off": "高分辨率分块：关闭"}),
+            "anchor_latent": ("LATENT", {"tooltip": "可选：inpainting 时需要，连到原始 latent_image 用于 mask 混合"}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -601,15 +667,20 @@ class QBH3SelfLiftPass2:
     FUNCTION = "sample"
     CATEGORY = _CATEGORY
     DESCRIPTION = (
-        "QIBO H3 二采（SelfLift 接力版）：输入一采的 relay_latent，以零噪声按剩余 sigma "
-        "调度在全分辨率继续 Euler 收尾，输出成片 latent。与原版 SelfLiftH3Sampler "
-        "（同 seed）逐位一致——预览与成片是同一条去噪轨迹。"
+        "QIBO H3 二采（SelfLift 接力版）：从一采的 relay_latent 读取低清干净端点，做 latent "
+        "放大（lift，可选倍数）+ re-noise + Euler 重建，然后以零噪声按剩余 sigma 调度在全分辨率 "
+        "继续 Euler 收尾，输出成片 latent。支持 latent_upscale_scale 选择放大倍数。"
+        "与原版 SelfLiftH3Sampler（同 seed）逐位一致——预览与成片是同一条去噪轨迹。"
     )
 
     def sample(self, model, positive, negative, vae, sampler, relay_latent, cfg,
-               model_hires=None, highres_tiling=False):
-        result = relay_stage2(model, positive, negative, relay_latent, sampler, float(cfg),
-                              model_hires=model_hires, highres_tiling=highres_tiling)
+               rho, w_min, w_max, upscaler_model, latent_upscale_scale,
+               model_hires=None, highres_tiling=False, anchor_latent=None):
+        result = relay_stage2(model, positive, negative, vae, relay_latent, sampler, float(cfg),
+                              float(rho), float(w_min), float(w_max), upscaler_model,
+                              float(latent_upscale_scale),
+                              model_hires=model_hires, highres_tiling=highres_tiling,
+                              anchor_latent=anchor_latent)
         return (result,)
 
 

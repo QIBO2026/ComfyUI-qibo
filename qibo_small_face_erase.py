@@ -121,10 +121,28 @@ def erase_small_faces(rgb, yolo_path, conf=0.12, keep_top=1, scale=1.8,
     return out, mask, n, len(targets)
 
 
+_MODELSCOPE_URL = "https://www.modelscope.cn/datasets/lanren/fahuo/resolve/master/face_yolov8m.pt"
+
+
+def _download_model(dest_path):
+    import urllib.request
+
+    print(f"[小脸涂抹] 模型不存在，开始下载 face_yolov8m.pt ...")
+    try:
+        urllib.request.urlretrieve(_MODELSCOPE_URL, dest_path)
+        print(f"[小脸涂抹] 下载完成：{dest_path}")
+    except Exception as e:
+        raise RuntimeError(
+            f"自动下载人脸检测模型失败（{e}），请手动下载 "
+            f"{_MODELSCOPE_URL} 放到 {os.path.dirname(dest_path)} 目录下"
+        )
+
+
 def _face_bbox_models():
     import folder_paths
 
     d = os.path.join(folder_paths.models_dir, "ultralytics", "bbox")
+    os.makedirs(d, exist_ok=True)
     if not os.path.isdir(d):
         return ["face_yolov8m.pt"]
     files = sorted(f for f in os.listdir(d) if f.lower().endswith((".pt", ".onnx")))
@@ -194,11 +212,11 @@ class QIBOSmallFaceEraseNode:
             fill = "自动背景"
 
         yolo_name = kw.get("人脸模型") or "face_yolov8m.pt"
-        yolo_path = os.path.join(folder_paths.models_dir, "ultralytics", "bbox", yolo_name)
+        yolo_dir = os.path.join(folder_paths.models_dir, "ultralytics", "bbox")
+        os.makedirs(yolo_dir, exist_ok=True)
+        yolo_path = os.path.join(yolo_dir, yolo_name)
         if not os.path.exists(yolo_path):
-            raise FileNotFoundError(
-                f"找不到人脸检测模型「{yolo_name}」，请确认它在 models/ultralytics/bbox/ 下"
-            )
+            _download_model(yolo_path)
 
         outs, masks = [], []
         for i in range(image.shape[0]):
