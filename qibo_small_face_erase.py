@@ -14,7 +14,7 @@
 
 import os
 
-import cv2
+
 import numpy as np
 import torch
 
@@ -29,6 +29,25 @@ _PRESET = {
 }
 
 _YOLO_CACHE = {}
+
+
+def _ensure_cv2():
+    try:
+        import cv2
+        return cv2
+    except ImportError:
+        import subprocess
+        import sys
+
+        print("[小脸涂抹] opencv-python 未安装，自动安装中（华为镜像源）...")
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "opencv-python",
+            "-i", "https://mirrors.huaweicloud.com/repository/pypi/simple",
+            "--trusted-host", "mirrors.huaweicloud.com",
+        ])
+        print("[小脸涂抹] opencv-python 安装完成")
+        import cv2
+        return cv2
 
 
 def _ensure_ultralytics():
@@ -79,6 +98,7 @@ def _bg_color(rgb):
 
 
 def _round_rect(mask, xa, ya, xb, yb, ratio):
+    cv2 = _ensure_cv2()
     ww, hh = xb - xa, yb - ya
     r = int(min(ww, hh) * max(0.0, min(ratio, 0.5)))
     if r < 2:
@@ -127,6 +147,7 @@ def erase_small_faces(rgb, yolo_path, conf=0.12, keep_top=1, scale=1.8,
         _round_rect(mask, xa, ya, xb, yb, round_ratio)
 
     if feather and feather > 0:
+        cv2 = _ensure_cv2()
         mask = cv2.GaussianBlur(mask, (0, 0), float(feather))
     mask = np.clip(mask, 0.0, 1.0)
 
