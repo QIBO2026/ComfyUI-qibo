@@ -882,9 +882,10 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
     @classmethod
     def execute(
         cls, model, clip, vae, audio_vae, sampler, sigmas, seed,
-        subtitle_text, reference_audio, audio_path, reference_image, width, height, overlap_frames,
-        continue_audio_latent, save_segments, save_latents,
-        segment_filename_prefix,
+        subtitle_text, reference_audio=None, audio_path="", reference_image=None,
+        width=832, height=480, overlap_frames=22,
+        continue_audio_latent=True, save_segments=True, save_latents=True,
+        segment_filename_prefix="lyric_segments",
     ):
         if width % 32 != 0 or height % 32 != 0:
             raise ValueError(
