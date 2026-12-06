@@ -715,6 +715,10 @@ def _save_animated_webp(
     pil_images = []
     for img in images:
         arr = (img.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
         pil_images.append(Image.fromarray(arr))
     file = f"{filename}_{counter:05}_.webp"
     filepath = os.path.join(full_output_folder, file)
@@ -775,7 +779,10 @@ def _vae_decode_video(vae, latent: dict) -> torch.Tensor:
         video_samples = samples.unbind()[0]
     else:
         video_samples = samples
-    return vae.decode(video_samples)
+    images = vae.decode(video_samples)
+    if images.ndim == 5:
+        images = images.reshape(-1, *images.shape[-3:])
+    return images
 
 
 def _vae_decode_audio(audio_vae, latent: dict) -> dict:
