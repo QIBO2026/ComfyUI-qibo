@@ -984,6 +984,17 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
                 denoise_mask = sampling_latent.get("noise_mask")
 
+                ref_audio_t = audio_latent["samples"].shape[-1]
+                audio_ref_block = {
+                    "kind": "audio",
+                    "ref_audio_t": ref_audio_t,
+                    "audio_latent": audio_latent["samples"],
+                }
+                existing_refs = conditioning[0][1].get("minimax_refs", [])
+                conditioning = node_helpers.conditioning_set_values(
+                    conditioning, {"minimax_refs": list(existing_refs) + [audio_ref_block]}
+                )
+
             sampled = _sample_segment(
                 sampling_model, conditioning, sampling_latent,
                 sampler, sigmas, int(seed), denoise_mask=denoise_mask,
