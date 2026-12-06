@@ -1053,7 +1053,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
 
         status_parts = [
             f"解析 {len(segments)} 段歌词",
-            f"重叠 {actual_overlap} 帧",
+            f"重叠 {_valid_guide_frames(int(overlap_frames))} 帧",
             f"种子 {int(seed)}",
         ]
         if has_locked_audio:
