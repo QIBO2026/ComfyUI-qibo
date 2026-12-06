@@ -270,6 +270,14 @@ def _apply_linear_temporal_noise_mask(
 
     actual_frames = _valid_guide_frames(int(guide_frames))
     video_tokens = _video_latent_t(actual_frames)
+    max_tokens = min(source_video.shape[2], target_video.shape[2]) - 1
+    if max_tokens < 1:
+        raise ValueError(
+            "源或目标 latent 太短，无法进行线性重叠"
+        )
+    while video_tokens > max_tokens and actual_frames > 1:
+        actual_frames = _valid_guide_frames(actual_frames - 1)
+        video_tokens = _video_latent_t(actual_frames)
     if video_tokens > source_video.shape[2] or video_tokens > target_video.shape[2]:
         raise ValueError(
             f"源或目标 latent 无法容纳 {actual_frames} 帧线性重叠（需 {video_tokens} 视频令牌）"
