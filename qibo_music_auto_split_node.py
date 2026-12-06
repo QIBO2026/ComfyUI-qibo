@@ -1,0 +1,201 @@
+"""QIBO 音乐自动分段节点。
+
+输入一首音乐（音频文件），自动按目标时长（默认 10 秒）把整首歌切分为连续分段，
+生成 LRC 时间轴文本，直接接入 QIBOH3LyricSegmentSampler（QIBO H3 歌词分段采样）
+驱动整首歌的分段视频生成。
+
+特性：
+  - 每段时长自动对齐 H3 的 5+17*n 帧规则（24fps），保证段间无缝衔接
+  - 支持跳过片头（start_seconds）、限制段数（max_segments，0=整首全拆）
+  - 每段画面提示词：prompt 多行时按段循环使用；支持 {index}/{n}/{total} 占位符
+  - 读取音频时长优先 PyAV，wav 回退标准库 wave
+"""
+
+from __future__ import annotations
+
+import os
+import wave
+
+import folder_paths
+
+_H3_FPS = 24
+_AUDIO_EXTS = (".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma")
+
+
+def _align_frame_count(n: int) -> int:
+    """与 comfy_extras.nodes_minimax_h3.align_frame_count 一致：向上对齐 5+17*n。"""
+    while n % 17 != 5:
+        n += 1
+    return n
+
+
+def _list_input_audio_files() -> list[str]:
+    files = set()
+    try:
+        input_dir = folder_paths.get_input_directory()
+        if os.path.isdir(input_dir):
+            for name in os.listdir(input_dir):
+                if name.lower().endswith(_AUDIO_EXTS):
+                    files.add(name)
+    except Exception:
+        pass
+    return sorted(files)
+
+
+def _get_audio_duration(audio_path: str) -> float | None:
+    if not audio_path or not os.path.isfile(audio_path):
+        return None
+    try:
+        import av
+        with av.open(audio_path) as container:
+            for stream_type in ("audio", "video"):
+                streams = getattr(container.streams, stream_type, None)
+                if streams:
+                    stream = streams[0]
+                    if stream.duration is not None and stream.time_base:
+                        return float(stream.duration * stream.time_base)
+    except Exception:
+        pass
+    # wav 回退
+    try:
+        with wave.open(audio_path, "rb") as wf:
+            return wf.getnframes() / float(wf.getframerate() or 1)
+    except Exception:
+        pass
+    return None
+
+
+def _format_lrc_time(seconds: float) -> str:
+    total = max(0.0, float(seconds))
+    minutes = int(total // 60)
+    secs = total - minutes * 60
+    return f"{minutes:02d}:{secs:05.2f}"
+
+
+def _resolve_audio_path(audio_file: str, audio_path: str) -> tuple[str | None, str]:
+    audio_path = (audio_path or "").strip()
+    if audio_path:
+        if os.path.isfile(audio_path):
+            return audio_path, ""
+        return None, f"audio_path 指定的文件不存在：{audio_path}"
+    if audio_file:
+        full = folder_paths.get_annotated_filepath(audio_file)
+        if os.path.isfile(full):
+            return full, ""
+        return None, f"输入目录中找不到音频文件：{audio_file}"
+    return None, "请选择 audio_file 或填写 audio_path"
+
+
+def _pick_prompt(raw_prompt: str, index: int, total: int) -> str:
+    lines = [line.strip() for line in (raw_prompt or "").splitlines() if line.strip()]
+    if not lines:
+        return f"音乐场景，第 {index} 段画面"
+    text = lines[(index - 1) % len(lines)]
+    return (
+        text.replace("{index}", str(index))
+        .replace("{n}", f"{index:02d}")
+        .replace("{total}", str(total))
+    )
+
+
+class QIBOMusicAutoSplitNode:
+    """输入一首音乐，自动按 ~10 秒切段生成 LRC 时间轴，供 H3 歌词分段采样使用。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio_file": (cls._audio_choices(),),
+                "audio_path": ("STRING", {
+                    "default": "",
+                    "tooltip": "手动填写音频绝对路径（wav/mp3/flac 等）；填了则优先使用，留空用上面下拉框",
+                }),
+                "segment_seconds": ("INT", {
+                    "default": 10, "min": 5, "max": 60, "step": 1,
+                    "tooltip": "每段目标时长（秒）。实际时长会对齐 H3 的 5+17*n 帧规则（24fps），如 10 秒 → 243 帧 ≈ 10.13 秒",
+                }),
+                "start_seconds": ("INT", {
+                    "default": 0, "min": 0, "max": 36000, "step": 1,
+                    "tooltip": "跳过片头秒数，从该时间点开始切段",
+                }),
+                "max_segments": ("INT", {
+                    "default": 0, "min": 0, "max": 999, "step": 1,
+                    "tooltip": "最多生成多少段，0 = 整首歌全部分段",
+                }),
+                "prompt": ("STRING", {
+                    "multiline": True,
+                    "default": "",
+                    "tooltip": "每段视频的画面提示词。多行时按段循环使用；支持占位符 {index} {n} {total}",
+                }),
+            },
+        }
+
+    @classmethod
+    def _audio_choices(cls):
+        files = _list_input_audio_files()
+        return files if files else ["（输入目录暂无音频，请直接填 audio_path）"]
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("subtitle_text", "audio_path", "status")
+    FUNCTION = "run"
+    CATEGORY = "QIBO/H3"
+
+    def run(self, audio_file, audio_path, segment_seconds, start_seconds, max_segments, prompt):
+        path, err = _resolve_audio_path(audio_file, audio_path)
+        if path is None:
+            raise ValueError(err)
+
+        duration = _get_audio_duration(path)
+        if duration is None or duration <= 0:
+            raise ValueError(f"无法读取音频时长：{path}（请确认文件为有效音频）")
+
+        segment_seconds = max(5.0, float(segment_seconds))
+        start_seconds = max(0.0, float(start_seconds))
+        max_segments = max(0, int(max_segments))
+
+        # 目标帧数向上对齐 5+17*n，保证与 H3 歌词分段采样无缝衔接
+        frames = _align_frame_count(max(5, round(segment_seconds * _H3_FPS)))
+        seg_duration = frames / _H3_FPS
+
+        # 先估算总段数（供 {total} 占位符使用）
+        if start_seconds >= duration:
+            raise ValueError(
+                f"start_seconds({start_seconds:.0f}s) 超过音频总时长({duration:.1f}s)"
+            )
+        est_count = max(1, int((duration - start_seconds) // seg_duration))
+        if (duration - start_seconds) % seg_duration > 0.5:
+            est_count += 1
+        if max_segments > 0:
+            est_count = min(est_count, max_segments)
+
+        entries = []
+        t = start_seconds
+        index = 1
+        while t < duration - 0.25:
+            text = _pick_prompt(prompt, index, est_count)
+            entries.append((t, text))
+            index += 1
+            if max_segments > 0 and index > max_segments:
+                break
+            t += seg_duration
+
+        lrc_lines = [f"[{_format_lrc_time(st)}]{text}" for st, text in entries]
+        subtitle_text = "\n".join(lrc_lines)
+
+        last_covered = entries[-1][0] + seg_duration
+        status = (
+            f"音频 {duration:.1f} 秒，从 {start_seconds:.0f}s 开始切分："
+            f"共 {len(entries)} 段 × {seg_duration:.2f}s（{frames} 帧/段，H3 5+17n 对齐），"
+            f"覆盖至 {min(last_covered, duration):.1f}s"
+        )
+
+        return (subtitle_text, path, status)
+
+
+NODE_CLASS_MAPPINGS = {
+    "QIBOMusicAutoSplitNode": QIBOMusicAutoSplitNode,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "QIBOMusicAutoSplitNode": "QIBO 音乐自动分段",
+}
