@@ -737,10 +737,14 @@ def _save_latent(samples: dict, filename_prefix: str) -> str:
     )
     file = f"{filename}_{counter:05}_.latent"
     filepath = os.path.join(full_output_folder, file)
-    output = {
-        "latent_tensor": samples["samples"],
-        "latent_format_version_0": torch.tensor([]),
-    }
+    raw = samples["samples"]
+    if hasattr(raw, "is_nested") and raw.is_nested:
+        parts = raw.unbind() if hasattr(raw, "unbind") else raw.tensors
+        output = {f"latent_tensor_{i}": t for i, t in enumerate(parts)}
+        output["_is_nested"] = torch.tensor([len(parts)])
+    else:
+        output = {"latent_tensor": raw}
+    output["latent_format_version_0"] = torch.tensor([])
     comfy.utils.save_torch_file(output, filepath)
     return filepath
 
