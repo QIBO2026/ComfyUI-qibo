@@ -188,7 +188,16 @@ def _build_segments_from_subtitle(
 
     actual_overlap = _valid_guide_frames(int(overlap_frames))
     for index, segment in enumerate(segments):
-        segment["overlap_frames"] = actual_overlap if index > 0 and actual_overlap > 0 else 0
+        seg_overlap = actual_overlap if index > 0 and actual_overlap > 0 else 0
+        if seg_overlap > 0 and segment["frame_count"] <= seg_overlap:
+            min_frames = seg_overlap + 1
+            aligned = h3_core.align_frame_count(min_frames)
+            if aligned <= seg_overlap:
+                aligned = seg_overlap + 17
+            segment["frame_count"] = aligned
+            segment["actual_duration"] = round(aligned / H3_FPS, 3)
+            segment["end_time"] = round(segment["start_time"] + segment["actual_duration"], 3)
+        segment["overlap_frames"] = seg_overlap
 
     return segments
 
@@ -974,6 +983,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                         model, masked_target, sigmas,
                         prefix_steps=details["video_tokens"],
                     )
+                    seg_overlap = details["frames"]
 
             if has_locked_audio:
                 if has_ref_audio:
