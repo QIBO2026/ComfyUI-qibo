@@ -119,15 +119,44 @@ def _get_audio_duration(audio_path: str) -> float | None:
     return None
 
 
+def _audio_dict_duration(audio: dict) -> float | None:
+    waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    sample_rate = int(audio.get("sample_rate", 0)) if isinstance(audio, dict) else 0
+    if waveform is None or sample_rate <= 0:
+        return None
+    return float(waveform.shape[-1]) / float(sample_rate)
+
+
+def _audio_dict_interval(audio: dict, start: float, duration: float) -> dict | None:
+    waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    sample_rate = int(audio.get("sample_rate", 0)) if isinstance(audio, dict) else 0
+    if waveform is None or sample_rate <= 0:
+        return None
+    start = max(0.0, float(start))
+    end = start + max(0.0, float(duration))
+    begin = max(0, int(round(start * sample_rate)))
+    finish = min(waveform.shape[-1], int(round(end * sample_rate)))
+    if finish <= begin:
+        return None
+    return {
+        "waveform": waveform[..., begin:finish].clone(),
+        "sample_rate": sample_rate,
+    }
+
+
 def _build_segments_from_subtitle(
     subtitle_text: str,
     audio_path: str,
     overlap_frames: int,
     width: int,
     height: int,
+    reference_audio: dict | None = None,
 ) -> list[dict]:
     lyrics = _parse_subtitle(subtitle_text)
-    audio_duration = _get_audio_duration(audio_path) if audio_path else None
+    if reference_audio is not None:
+        audio_duration = _audio_dict_duration(reference_audio)
+    else:
+        audio_duration = _get_audio_duration(audio_path) if audio_path else None
 
     segments = []
     for index, lyric in enumerate(lyrics):
@@ -809,13 +838,22 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     "subtitle_text", multiline=True,
                     tooltip="LRC 或 SRT 格式字幕文本。LRC 用 [mm:ss.xx] 时间标记，SRT 用序号+时间戳格式。自动检测格式。",
                 ),
-                io.String.Input("audio_path"),
+                io.Audio.Input(
+                    "reference_audio", optional=True,
+                    tooltip="参考音频（整首歌曲），通过节点连线传入。优先使用，留空则用下方 audio_path。",
+                ),
+                io.String.Input(
+                    "audio_path",
+                    tooltip="音频文件绝对路径（wav/mp3/flac 等）。当 reference_audio 未连线时使用。",
+                ),
                 io.Image.Input(
                     "reference_image", optional=True,
                     tooltip="参考图（角色形象），作为每段视频的首帧 keyframe 锚点。",
                 ),
-                io.Int.Input("width", default=848, min=32, max=16384, step=32),
-                io.Int.Input("height", default=480, min=32, max=16384, step=32),
+                io.Int.Input("width", default=832, min=32, max=16384, step=32,
+                    tooltip="视频宽度，必须是 32 的倍数（H3 patch_size 要求）。"),
+                io.Int.Input("height", default=480, min=32, max=16384, step=32,
+                    tooltip="视频高度，必须是 32 的倍数（H3 patch_size 要求）。"),
                 io.Int.Input(
                     "overlap_frames", default=22, min=1, max=362,
                     tooltip="段间重叠帧数，自动对齐到 H3 的 5+17*n 规则。",
@@ -844,16 +882,24 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
     @classmethod
     def execute(
         cls, model, clip, vae, audio_vae, sampler, sigmas, seed,
-        subtitle_text, audio_path, reference_image, width, height, overlap_frames,
+        subtitle_text, reference_audio, audio_path, reference_image, width, height, overlap_frames,
         continue_audio_latent, save_segments, save_latents,
         segment_filename_prefix,
     ):
+        if width % 32 != 0 or height % 32 != 0:
+            raise ValueError(
+                f"width({width}) 和 height({height}) 必须是 32 的倍数（H3 patch_size=2 × VAE 下采样 16 = 32）"
+            )
+
+        has_ref_audio = reference_audio is not None
+        has_path_audio = bool(audio_path and os.path.isfile(audio_path))
+        has_locked_audio = has_ref_audio or has_path_audio
+        soft_audio = bool(continue_audio_latent) and not has_locked_audio
+
         segments = _build_segments_from_subtitle(
             subtitle_text, audio_path, overlap_frames, width, height,
+            reference_audio=reference_audio if has_ref_audio else None,
         )
-        actual_overlap = _valid_guide_frames(int(overlap_frames))
-        has_locked_audio = bool(audio_path and os.path.isfile(audio_path))
-        soft_audio = bool(continue_audio_latent) and not has_locked_audio
 
         steps = _drift_control_step_count(sigmas)
         if steps < 1:
@@ -910,11 +956,18 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     )
 
             if has_locked_audio:
-                audio_interval = _decode_audio_interval(
-                    audio_path, segment["start_time"], segment["actual_duration"],
-                )
-                if audio_interval is None:
-                    raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
+                if has_ref_audio:
+                    audio_interval = _audio_dict_interval(
+                        reference_audio, segment["start_time"], segment["actual_duration"],
+                    )
+                    if audio_interval is None:
+                        raise ValueError(f"无法从参考音频截取段 {number} 的音频区间")
+                else:
+                    audio_interval = _decode_audio_interval(
+                        audio_path, segment["start_time"], segment["actual_duration"],
+                    )
+                    if audio_interval is None:
+                        raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
                 audio_latent = _vae_encode_audio(audio_vae, audio_interval)
                 sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
                 denoise_mask = sampling_latent.get("noise_mask")
@@ -975,9 +1028,14 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     merged_audio["waveform"] = waveform[..., :output_samples].clone()
 
         if has_locked_audio:
-            full_audio = _decode_audio_interval(
-                audio_path, 0.0, target_output_frames / H3_FPS,
-            )
+            if has_ref_audio:
+                full_audio = _audio_dict_interval(
+                    reference_audio, 0.0, target_output_frames / H3_FPS,
+                )
+            else:
+                full_audio = _decode_audio_interval(
+                    audio_path, 0.0, target_output_frames / H3_FPS,
+                )
             if full_audio is not None:
                 merged_audio = full_audio
 
