@@ -888,6 +888,14 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 ),
                 io.Boolean.Input("continue_audio_latent", default=True),
                 io.Boolean.Input(
+                    "lip_sync", default=False,
+                    tooltip="对口型模式：音频作为驱动条件注入 conditioning，模型根据音频内容生成对应嘴型动作。关闭时为原音锁定模式（保留原始音频不变）。",
+                ),
+                io.String.Input(
+                    "lip_sync_prompt", default="",
+                    tooltip="对口型模式额外提示词，自动拼接到每段歌词前。留空则使用默认描述。",
+                ),
+                io.Boolean.Input(
                     "save_segments", default=True,
                     tooltip="每段保存为单独的视频文件(webp)和 latent 文件(.pt)。",
                 ),
@@ -912,7 +920,8 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
         cls, model, clip, vae, audio_vae, sampler, sigmas, seed,
         subtitle_text, reference_audio=None, audio_path="", reference_image=None,
         width=832, height=480, overlap_frames=22,
-        continue_audio_latent=True, save_segments=True, save_latents=True,
+        continue_audio_latent=True, lip_sync=False, lip_sync_prompt="",
+        save_segments=True, save_latents=True,
         segment_filename_prefix="lyric_segments",
     ):
         if width % 32 != 0 or height % 32 != 0:
@@ -922,8 +931,10 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
 
         has_ref_audio = reference_audio is not None
         has_path_audio = bool(audio_path and os.path.isfile(audio_path))
-        has_locked_audio = has_ref_audio or has_path_audio
-        soft_audio = bool(continue_audio_latent) and not has_locked_audio
+        has_audio_input = has_ref_audio or has_path_audio
+        lip_sync_mode = bool(lip_sync) and has_audio_input
+        lock_audio_mode = has_audio_input and not lip_sync_mode
+        soft_audio = bool(continue_audio_latent) and not has_audio_input
 
         segments = _build_segments_from_subtitle(
             subtitle_text, audio_path, overlap_frames, width, height,
@@ -944,8 +955,13 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
             number = segment["index"]
             seg_overlap = segment["overlap_frames"]
 
+            seg_prompt = segment["lyric"]
+            if lip_sync_mode:
+                lip_desc = lip_sync_prompt.strip() if lip_sync_prompt.strip() else "人物对口型唱歌，嘴型与音频内容同步"
+                seg_prompt = f"{lip_desc}。{seg_prompt}"
+
             conditioning, target_latent = _create_conditioning(
-                clip, vae, segment["lyric"], width, height, segment["frame_count"],
+                clip, vae, seg_prompt, width, height, segment["frame_count"],
                 reference_image=reference_image,
             )
 
@@ -985,7 +1001,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     )
                     seg_overlap = details["frames"]
 
-            if has_locked_audio:
+            if has_audio_input:
                 if has_ref_audio:
                     audio_interval = _audio_dict_interval(
                         reference_audio, segment["start_time"], segment["actual_duration"],
@@ -999,8 +1015,6 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     if audio_interval is None:
                         raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
                 audio_latent = _vae_encode_audio(audio_vae, audio_interval)
-                sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
-                denoise_mask = sampling_latent.get("noise_mask")
 
                 ref_audio_t = audio_latent["samples"].shape[-1]
                 audio_ref_block = {
@@ -1012,6 +1026,10 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 conditioning = node_helpers.conditioning_set_values(
                     conditioning, {"minimax_refs": list(existing_refs) + [audio_ref_block]}
                 )
+
+                if lock_audio_mode:
+                    sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
+                    denoise_mask = sampling_latent.get("noise_mask")
 
             sampled = _sample_segment(
                 sampling_model, conditioning, sampling_latent,
@@ -1068,7 +1086,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     merged_audio = dict(merged_audio)
                     merged_audio["waveform"] = waveform[..., :output_samples].clone()
 
-        if has_locked_audio:
+        if lock_audio_mode:
             if has_ref_audio:
                 full_audio = _audio_dict_interval(
                     reference_audio, 0.0, target_output_frames / H3_FPS,
@@ -1085,8 +1103,10 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
             f"重叠 {_valid_guide_frames(int(overlap_frames))} 帧",
             f"种子 {int(seed)}",
         ]
-        if has_locked_audio:
+        if lock_audio_mode:
             status_parts.append("原音锁定")
+        if lip_sync_mode:
+            status_parts.append("对口型生成")
         if save_segments:
             status_parts.append("分段视频已保存")
         if save_latents:
