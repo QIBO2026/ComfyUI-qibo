@@ -162,7 +162,7 @@
         {"localized_name": "Status", "name": "Status", "type": "STRING", "links": null}
       ],
       "properties": {"Node name for S&R": "QIBOH3LyricSegmentSampler"},
-      "widgets_values": [0, "fixed", "", "", 832, 480, 22, true, true, true, "music_segments"]
+      "widgets_values": [0, "fixed", "", "", 832, 480, 22, true, false, "", true, true, "music_segments"]
     },
     {
       "id": 10,

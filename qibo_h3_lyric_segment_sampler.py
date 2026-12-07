@@ -36,6 +36,7 @@ from comfy_api.latest import io
 
 H3_FPS = 24
 AUDIO_LATENT_FPS = 40
+FRAME_RESCALE = 5.0 / 3.0
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -223,9 +224,21 @@ def _create_empty_av_latent(width: int, height: int, frame_count: int) -> dict:
     return latent
 
 
+def _encode_ref_audio(audio_vae, audio: dict) -> tuple[torch.Tensor, int]:
+    waveform = audio["waveform"]
+    sr = audio["sample_rate"]
+    vae_sr = getattr(audio_vae, "audio_sample_rate", 32000)
+    if sr != vae_sr:
+        import comfy.audio
+        waveform = comfy.audio.resample(waveform, sr, vae_sr)
+    z = audio_vae.encode(waveform[:1].movedim(1, -1))
+    return z, z.shape[-1]
+
+
 def _create_conditioning(
     clip, vae, prompt: str, width: int, height: int, frame_count: int,
     reference_image: torch.Tensor | None = None,
+    audio_vae=None, audio_interval: dict | None = None,
 ):
     latent = _create_empty_av_latent(width, height, frame_count)
     images_for_tokens = []
@@ -233,12 +246,28 @@ def _create_conditioning(
     if reference_image is not None:
         ref_img = h3_core._resize(reference_image[:1], width, height, "disabled")
         images_for_tokens.append(ref_img)
-        keyframes.append({"resolved_frame_index": 0, "image": ref_img})
+
+    keyframe = {"resolved_frame_index": 0}
+    if reference_image is not None:
+        ref_img = h3_core._resize(reference_image[:1], width, height, "disabled")
+        keyframe["latent"] = vae.encode(ref_img)
+
+    if audio_interval is not None and audio_vae is not None:
+        audio_latent, ref_audio_t = _encode_ref_audio(audio_vae, audio_interval)
+        samples = latent["samples"]
+        audio_target_t = samples.tensors[1].shape[-1]
+        max_rt = math.floor(audio_target_t - FRAME_RESCALE * 0)
+        if max_rt < 1:
+            raise ValueError("音频太短，无法锚定到视频起始帧")
+        if ref_audio_t > max_rt:
+            audio_latent = audio_latent[..., :max_rt].clone()
+        keyframe["audio_latent"] = audio_latent
+
+    keyframes.append(keyframe)
+
     tokens = clip.tokenize(prompt, images=images_for_tokens)
     conditioning = clip.encode_from_tokens_scheduled(tokens)
     if keyframes:
-        for kf in keyframes:
-            kf["latent"] = vae.encode(kf.pop("image"))
         conditioning = node_helpers.conditioning_set_values(
             conditioning, {"minimax_keyframes": keyframes}
         )
@@ -960,10 +989,32 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 lip_desc = lip_sync_prompt.strip() if lip_sync_prompt.strip() else "人物对口型唱歌，嘴型与音频内容同步"
                 seg_prompt = f"{lip_desc}。{seg_prompt}"
 
-            conditioning, target_latent = _create_conditioning(
-                clip, vae, seg_prompt, width, height, segment["frame_count"],
-                reference_image=reference_image,
-            )
+            audio_interval = None
+            if has_audio_input:
+                if has_ref_audio:
+                    audio_interval = _audio_dict_interval(
+                        reference_audio, segment["start_time"], segment["actual_duration"],
+                    )
+                    if audio_interval is None:
+                        raise ValueError(f"无法从参考音频截取段 {number} 的音频区间")
+                else:
+                    audio_interval = _decode_audio_interval(
+                        audio_path, segment["start_time"], segment["actual_duration"],
+                    )
+                    if audio_interval is None:
+                        raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
+
+            if lip_sync_mode:
+                conditioning, target_latent = _create_conditioning(
+                    clip, vae, seg_prompt, width, height, segment["frame_count"],
+                    reference_image=reference_image,
+                    audio_vae=audio_vae, audio_interval=audio_interval,
+                )
+            else:
+                conditioning, target_latent = _create_conditioning(
+                    clip, vae, seg_prompt, width, height, segment["frame_count"],
+                    reference_image=reference_image,
+                )
 
             sampling_latent = target_latent
             sampling_model = model
@@ -986,12 +1037,13 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                         conditioning, {"minimax_keyframes": keyframes}
                     )
                 else:
+                    audio_overlap = soft_audio or lip_sync_mode
                     masked_target, details = _apply_linear_temporal_noise_mask(
                         target_latent=target_latent,
                         source_latent=previous_latent,
                         guide_frames=seg_overlap,
-                        include_audio=soft_audio,
-                        audio_soft_release=soft_audio,
+                        include_audio=audio_overlap,
+                        audio_soft_release=audio_overlap,
                     )
                     sampling_latent = masked_target
                     denoise_mask = masked_target.get("noise_mask")
@@ -1001,19 +1053,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     )
                     seg_overlap = details["frames"]
 
-            if has_audio_input:
-                if has_ref_audio:
-                    audio_interval = _audio_dict_interval(
-                        reference_audio, segment["start_time"], segment["actual_duration"],
-                    )
-                    if audio_interval is None:
-                        raise ValueError(f"无法从参考音频截取段 {number} 的音频区间")
-                else:
-                    audio_interval = _decode_audio_interval(
-                        audio_path, segment["start_time"], segment["actual_duration"],
-                    )
-                    if audio_interval is None:
-                        raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
+            if lock_audio_mode:
                 audio_latent = _vae_encode_audio(audio_vae, audio_interval)
 
                 ref_audio_t = audio_latent["samples"].shape[-1]
@@ -1027,9 +1067,8 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     conditioning, {"minimax_refs": list(existing_refs) + [audio_ref_block]}
                 )
 
-                if lock_audio_mode:
-                    sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
-                    denoise_mask = sampling_latent.get("noise_mask")
+                sampling_latent = _lock_audio_in_latent(sampling_latent, audio_latent)
+                denoise_mask = sampling_latent.get("noise_mask")
 
             sampled = _sample_segment(
                 sampling_model, conditioning, sampling_latent,
