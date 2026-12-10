@@ -244,12 +244,12 @@ def _create_conditioning(
     images_for_tokens = []
     keyframes = []
     if reference_image is not None:
-        ref_img = h3_core._resize(reference_image[:1], width, height, "disabled")
+        ref_img = h3_core._resize(reference_image[:1], width, height, "center")
         images_for_tokens.append(ref_img)
 
     keyframe = {"resolved_frame_index": 0}
     if reference_image is not None:
-        ref_img = h3_core._resize(reference_image[:1], width, height, "disabled")
+        ref_img = h3_core._resize(reference_image[:1], width, height, "center")
         keyframe["latent"] = vae.encode(ref_img)
 
     if audio_interval is not None and audio_vae is not None:
@@ -884,7 +884,7 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 io.Model.Input("model"),
                 io.Clip.Input("clip"),
                 io.Vae.Input("vae"),
-                io.Vae.Input("audio_vae"),
+                io.Vae.Input("audio_vae", display_name="音频VAE"),
                 io.Sampler.Input("sampler"),
                 io.Sigmas.Input("sigmas"),
                 io.Int.Input(
@@ -893,54 +893,67 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                 ),
                 io.String.Input(
                     "subtitle_text", multiline=True,
+                    display_name="字幕文本",
                     tooltip="LRC 或 SRT 格式字幕文本。LRC 用 [mm:ss.xx] 时间标记，SRT 用序号+时间戳格式。自动检测格式。",
                 ),
                 io.Audio.Input(
                     "reference_audio", optional=True,
-                    tooltip="参考音频（整首歌曲），通过节点连线传入。优先使用，留空则用下方 audio_path。",
+                    display_name="参考音频",
+                    tooltip="参考音频（整首歌曲），通过节点连线传入。优先使用，留空则用下方音频路径。",
                 ),
                 io.String.Input(
                     "audio_path",
-                    tooltip="音频文件绝对路径（wav/mp3/flac 等）。当 reference_audio 未连线时使用。",
+                    display_name="音频路径",
+                    tooltip="音频文件绝对路径（wav/mp3/flac 等）。当参考音频未连线时使用。",
                 ),
                 io.Image.Input(
                     "reference_image", optional=True,
+                    display_name="参考图",
                     tooltip="参考图（角色形象），作为每段视频的首帧 keyframe 锚点。",
                 ),
                 io.Int.Input("width", default=832, min=32, max=16384, step=32,
+                    display_name="宽度",
                     tooltip="视频宽度，必须是 32 的倍数（H3 patch_size 要求）。"),
                 io.Int.Input("height", default=480, min=32, max=16384, step=32,
+                    display_name="高度",
                     tooltip="视频高度，必须是 32 的倍数（H3 patch_size 要求）。"),
                 io.Int.Input(
                     "overlap_frames", default=22, min=1, max=362,
+                    display_name="重叠帧数",
                     tooltip="段间重叠帧数，自动对齐到 H3 的 5+17*n 规则。",
                 ),
-                io.Boolean.Input("continue_audio_latent", default=True),
+                io.Boolean.Input("continue_audio_latent", default=True,
+                    display_name="音频连续过渡"),
                 io.Boolean.Input(
                     "lip_sync", default=False,
+                    display_name="对口型模式",
                     tooltip="对口型模式：音频作为驱动条件注入 conditioning，模型根据音频内容生成对应嘴型动作。关闭时为原音锁定模式（保留原始音频不变）。",
                 ),
                 io.String.Input(
                     "lip_sync_prompt", default="",
+                    display_name="对口型提示词",
                     tooltip="对口型模式额外提示词，自动拼接到每段歌词前。留空则使用默认描述。",
                 ),
                 io.Boolean.Input(
                     "save_segments", default=True,
+                    display_name="保存分段视频",
                     tooltip="每段保存为单独的视频文件(webp)和 latent 文件(.pt)。",
                 ),
                 io.Boolean.Input(
                     "save_latents", default=True,
+                    display_name="保存分段Latent",
                     tooltip="每段 latent 保存到 output 目录的 .pt 文件。",
                 ),
                 io.String.Input(
                     "segment_filename_prefix", default="lyric_segments",
+                    display_name="分段文件名前缀",
                 ),
             ],
             outputs=[
-                io.Latent.Output(display_name="Last Latent"),
-                io.Image.Output(display_name="Merged Frames"),
-                io.Audio.Output(display_name="Merged Audio"),
-                io.String.Output(display_name="Status"),
+                io.Latent.Output(display_name="最终Latent"),
+                io.Image.Output(display_name="合并帧"),
+                io.Audio.Output(display_name="合并音频"),
+                io.String.Output(display_name="状态信息"),
             ],
         )
 
