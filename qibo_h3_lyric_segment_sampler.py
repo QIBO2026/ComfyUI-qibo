@@ -66,6 +66,46 @@ def _parse_lrc(lrc_text: str) -> list[dict]:
     return lines
 
 
+def _parse_segment_images(subtitle_text: str) -> tuple[dict[int, str], dict[int, str]]:
+    """解析扩展 LRC 格式中的 @@img:N=filename 和 @@ref:N=filename 行。
+    返回 (img_map, ref_map)，键为段序号（1-based），值为 input 目录中的文件名。
+    """
+    img_map = {}
+    ref_map = {}
+    img_pattern = re.compile(r"@@img:(\d+)=(.+)")
+    ref_pattern = re.compile(r"@@ref:(\d+)=(.+)")
+    for raw_line in (subtitle_text or "").splitlines():
+        line = raw_line.strip()
+        m = img_pattern.match(line)
+        if m:
+            img_map[int(m.group(1))] = m.group(2).strip()
+            continue
+        m = ref_pattern.match(line)
+        if m:
+            ref_map[int(m.group(1))] = m.group(2).strip()
+    return img_map, ref_map
+
+
+def _load_segment_image(filename: str) -> torch.Tensor | None:
+    """从 input 目录加载图片，返回 IMAGE tensor [1,H,W,C] 或 None。"""
+    if not filename:
+        return None
+    try:
+        from PIL import Image
+        import numpy as np
+        input_dir = folder_paths.get_input_directory()
+        path = os.path.join(input_dir, filename)
+        if not os.path.isfile(path):
+            print(f"[QIBOH3LyricSegmentSampler] 段图片不存在: {path}")
+            return None
+        img = Image.open(path).convert("RGB")
+        arr = np.array(img).astype(np.float32) / 255.0
+        return torch.from_numpy(arr).unsqueeze(0)
+    except Exception as e:
+        print(f"[QIBOH3LyricSegmentSampler] 加载段图片失败 {filename}: {e}")
+        return None
+
+
 def _parse_srt(srt_text: str) -> list[dict]:
     lines = []
     pattern = re.compile(
@@ -152,12 +192,17 @@ def _build_segments_from_subtitle(
     width: int,
     height: int,
     reference_audio: dict | None = None,
+    img_map: dict[int, str] | None = None,
+    ref_map: dict[int, str] | None = None,
 ) -> list[dict]:
     lyrics = _parse_subtitle(subtitle_text)
     if reference_audio is not None:
         audio_duration = _audio_dict_duration(reference_audio)
     else:
         audio_duration = _get_audio_duration(audio_path) if audio_path else None
+
+    img_map = img_map or {}
+    ref_map = ref_map or {}
 
     segments = []
     for index, lyric in enumerate(lyrics):
@@ -175,8 +220,9 @@ def _build_segments_from_subtitle(
         frame_count = h3_core.align_frame_count(max(5, round(raw_duration * H3_FPS)))
         actual_duration = frame_count / H3_FPS
 
+        seg_num = index + 1
         segments.append({
-            "index": index + 1,
+            "index": seg_num,
             "lyric": lyric["text"],
             "start_time": round(start_time, 3),
             "end_time": round(start_time + actual_duration, 3),
@@ -185,6 +231,8 @@ def _build_segments_from_subtitle(
             "actual_duration": round(actual_duration, 3),
             "width": width,
             "height": height,
+            "image_file": img_map.get(seg_num, ""),
+            "ref_file": ref_map.get(seg_num, ""),
         })
 
     actual_overlap = _valid_guide_frames(int(overlap_frames))
@@ -238,18 +286,24 @@ def _encode_ref_audio(audio_vae, audio: dict) -> tuple[torch.Tensor, int]:
 def _create_conditioning(
     clip, vae, prompt: str, width: int, height: int, frame_count: int,
     reference_image: torch.Tensor | None = None,
+    segment_image: torch.Tensor | None = None,
+    segment_ref_image: torch.Tensor | None = None,
     audio_vae=None, audio_interval: dict | None = None,
 ):
     latent = _create_empty_av_latent(width, height, frame_count)
     images_for_tokens = []
     keyframes = []
-    if reference_image is not None:
-        ref_img = h3_core._resize(reference_image[:1], width, height, "center")
+
+    keyframe_img = segment_image if segment_image is not None else reference_image
+    token_img = segment_ref_image if segment_ref_image is not None else keyframe_img
+
+    if token_img is not None:
+        ref_img = h3_core._resize(token_img[:1], width, height, "center")
         images_for_tokens.append(ref_img)
 
     keyframe = {"resolved_frame_index": 0}
-    if reference_image is not None:
-        ref_img = h3_core._resize(reference_image[:1], width, height, "center")
+    if keyframe_img is not None:
+        ref_img = h3_core._resize(keyframe_img[:1], width, height, "center")
         keyframe["latent"] = vae.encode(ref_img)
 
     if audio_interval is not None and audio_vae is not None:
@@ -978,9 +1032,12 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
         lock_audio_mode = has_audio_input and not lip_sync_mode
         soft_audio = bool(continue_audio_latent) and not has_audio_input
 
+        img_map, ref_map = _parse_segment_images(subtitle_text)
+
         segments = _build_segments_from_subtitle(
             subtitle_text, audio_path, overlap_frames, width, height,
             reference_audio=reference_audio if has_ref_audio else None,
+            img_map=img_map, ref_map=ref_map,
         )
 
         steps = _drift_control_step_count(sigmas)
@@ -1017,16 +1074,27 @@ class QIBOH3LyricSegmentSampler(io.ComfyNode):
                     if audio_interval is None:
                         raise ValueError(f"无法从 {audio_path} 解码段 {number} 的音频区间")
 
+            seg_image = None
+            seg_ref_image = None
+            if segment.get("image_file"):
+                seg_image = _load_segment_image(segment["image_file"])
+            if segment.get("ref_file"):
+                seg_ref_image = _load_segment_image(segment["ref_file"])
+
             if lip_sync_mode:
                 conditioning, target_latent = _create_conditioning(
                     clip, vae, seg_prompt, width, height, segment["frame_count"],
                     reference_image=reference_image,
+                    segment_image=seg_image,
+                    segment_ref_image=seg_ref_image,
                     audio_vae=audio_vae, audio_interval=audio_interval,
                 )
             else:
                 conditioning, target_latent = _create_conditioning(
                     clip, vae, seg_prompt, width, height, segment["frame_count"],
                     reference_image=reference_image,
+                    segment_image=seg_image,
+                    segment_ref_image=seg_ref_image,
                 )
 
             sampling_latent = target_latent

@@ -9,6 +9,9 @@
   - 支持跳过片头（start_seconds）、限制段数（max_segments，0=整首全拆）
   - 每段画面提示词：prompt 多行时按段循环使用；支持 {index}/{n}/{total} 占位符
   - 读取音频时长优先 PyAV，wav 回退标准库 wave
+  - 支持每段独立图片和参考图：images/ref_images 输入 IMAGE batch，按段顺序对应
+    图片路径写入扩展 LRC 格式（@@img:N=filename / @@ref:N=filename），
+    QIBOH3LyricSegmentSampler 解析后为每段使用对应图片
 """
 
 from __future__ import annotations
@@ -17,6 +20,16 @@ import os
 import wave
 
 import folder_paths
+import torch
+
+try:
+    from server import PromptServer
+    from aiohttp import web
+    _SERVER_AVAILABLE = True
+except ImportError:
+    _SERVER_AVAILABLE = False
+    PromptServer = None
+    web = None
 
 _H3_FPS = 24
 _AUDIO_EXTS = (".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma")
@@ -98,6 +111,26 @@ def _pick_prompt(raw_prompt: str, index: int, total: int) -> str:
     )
 
 
+def _save_segment_images(images: torch.Tensor, prefix: str) -> list[str]:
+    """将 IMAGE batch [N,H,W,C] 拆分保存到 input 目录，返回文件名列表。"""
+    if images is None:
+        return []
+    from PIL import Image
+    import numpy as np
+
+    input_dir = folder_paths.get_input_directory()
+    os.makedirs(input_dir, exist_ok=True)
+    names = []
+    batch = images if images.ndim == 4 else images.unsqueeze(0)
+    for i in range(batch.shape[0]):
+        img_np = (batch[i].clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+        filename = f"{prefix}_{i + 1:03d}.png"
+        filepath = os.path.join(input_dir, filename)
+        Image.fromarray(img_np).save(filepath)
+        names.append(filename)
+    return names
+
+
 class QIBOMusicAutoSplitNode:
     """输入一首音乐，自动按 ~10 秒切段生成 LRC 时间轴，供 H3 歌词分段采样使用。"""
 
@@ -128,6 +161,14 @@ class QIBOMusicAutoSplitNode:
                     "tooltip": "每段视频的画面提示词。多行时按段循环使用；支持占位符 {index} {n} {total}",
                 }),
             },
+            "optional": {
+                "images": ("IMAGE", {
+                    "tooltip": "每段画面图片（IMAGE batch），按段顺序对应。第 N 张图作为第 N 段的首帧 keyframe",
+                }),
+                "ref_images": ("IMAGE", {
+                    "tooltip": "每段参考图（IMAGE batch），按段顺序对应。第 N 张图作为第 N 段的角色形象参考",
+                }),
+            },
         }
 
     @classmethod
@@ -140,7 +181,7 @@ class QIBOMusicAutoSplitNode:
     FUNCTION = "run"
     CATEGORY = "QIBO/H3"
 
-    def run(self, audio_file, audio_path, segment_seconds, start_seconds, max_segments, prompt):
+    def run(self, audio_file, audio_path, segment_seconds, start_seconds, max_segments, prompt, images=None, ref_images=None):
         path, err = _resolve_audio_path(audio_file, audio_path)
         if path is None:
             raise ValueError(err)
@@ -153,11 +194,9 @@ class QIBOMusicAutoSplitNode:
         start_seconds = max(0.0, float(start_seconds))
         max_segments = max(0, int(max_segments))
 
-        # 目标帧数向上对齐 5+17*n，保证与 H3 歌词分段采样无缝衔接
         frames = _align_frame_count(max(5, round(segment_seconds * _H3_FPS)))
         seg_duration = frames / _H3_FPS
 
-        # 先估算总段数（供 {total} 占位符使用）
         if start_seconds >= duration:
             raise ValueError(
                 f"start_seconds({start_seconds:.0f}s) 超过音频总时长({duration:.1f}s)"
@@ -180,16 +219,49 @@ class QIBOMusicAutoSplitNode:
             t += seg_duration
 
         lrc_lines = [f"[{_format_lrc_time(st)}]{text}" for st, text in entries]
+
+        img_names = []
+        ref_names = []
+        if images is not None:
+            img_names = _save_segment_images(images, "qibo_seg_img")
+        if ref_images is not None:
+            ref_names = _save_segment_images(ref_images, "qibo_seg_ref")
+
+        for i, (st, text) in enumerate(entries):
+            seg_num = i + 1
+            if seg_num <= len(img_names):
+                lrc_lines.append(f"@@img:{seg_num}={img_names[seg_num - 1]}")
+            if seg_num <= len(ref_names):
+                lrc_lines.append(f"@@ref:{seg_num}={ref_names[seg_num - 1]}")
+
         subtitle_text = "\n".join(lrc_lines)
 
         last_covered = entries[-1][0] + seg_duration
-        status = (
+        status_parts = [
             f"音频 {duration:.1f} 秒，从 {start_seconds:.0f}s 开始切分："
             f"共 {len(entries)} 段 × {seg_duration:.2f}s（{frames} 帧/段，H3 5+17n 对齐），"
             f"覆盖至 {min(last_covered, duration):.1f}s"
-        )
+        ]
+        if img_names:
+            status_parts.append(f"段画面图片 {len(img_names)} 张")
+        if ref_names:
+            status_parts.append(f"段参考图 {len(ref_names)} 张")
 
-        return (subtitle_text, path, status)
+        return (subtitle_text, path, "；".join(status_parts))
+
+
+def register_server_routes():
+    if not _SERVER_AVAILABLE:
+        return
+    routes = PromptServer.instance.routes
+
+    @routes.get("/qibo/music_audio_list")
+    async def music_audio_list(request):
+        files = _list_input_audio_files()
+        return web.json_response({"files": files})
+
+
+register_server_routes()
 
 
 NODE_CLASS_MAPPINGS = {
