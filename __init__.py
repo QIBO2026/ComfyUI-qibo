@@ -56,35 +56,35 @@ except Exception as e:
 try:
     from .qibo_chunked_upload import register_server_routes
     register_server_routes()
-    print("✅ QIBO 分块上传服务端路由已注册")
+
 except Exception as e:
     print(f"⚠️ QIBO 分块上传路由注册失败: {e}")
 
 try:
     from .qibo_workflow_check import register_server_routes as register_workflow_check_routes
     register_workflow_check_routes()
-    print("✅ QIBO 工作流体检路由已注册")
+
 except Exception as e:
     print(f"⚠️ QIBO 工作流体检路由注册失败: {e}")
 
 try:
     from .qibo_modelscope import register_server_routes as register_modelscope_routes
     register_modelscope_routes()
-    print("✅ QIBO 魔搭搜索下载路由已注册")
+
 except Exception as e:
     print(f"⚠️ QIBO 魔搭路由注册失败: {e}")
 
 try:
     from .qibo_h3_archive_api import register_server_routes as register_h3_archive_routes
     register_h3_archive_routes()
-    print("✅ QIBO H3 接力存档管理路由已注册")
+
 except Exception as e:
     print(f"⚠️ QIBO H3 接力存档管理路由注册失败: {e}")
 
 try:
     from .qibo_download_extract_node import register_server_routes as register_download_extract_routes
     register_download_extract_routes()
-    print("✅ QIBO 下载解压路由已注册")
+
 except Exception as e:
     print(f"⚠️ QIBO 下载解压路由注册失败: {e}")
 
@@ -196,7 +196,7 @@ try:
     NODE_DISPLAY_NAME_MAPPINGS.update(_loop_disp_map)
     NODE_CLASS_MAPPINGS["QIBOLoopContainer"] = QIBOLoopContainer
     NODE_DISPLAY_NAME_MAPPINGS["QIBOLoopContainer"] = "QIBO 循环（视觉合并）"
-    print(f"✅ QIBO 循环节点已注册 ({len(_loop_cls_map) + 1} 个)")
+
 except Exception as e:
     print(f"⚠️ QIBO 循环节点注册失败: {e}")
 

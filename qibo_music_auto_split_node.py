@@ -12,10 +12,13 @@
   - 支持每段独立图片和参考图：images/ref_images 输入 IMAGE batch，按段顺序对应
     图片路径写入扩展 LRC 格式（@@img:N=filename / @@ref:N=filename），
     QIBOH3LyricSegmentSampler 解析后为每段使用对应图片
+  - segment_config（JSON）：前端分段编辑器写入的每段提示词+图片文件名，
+    优先于 prompt/images/ref_images 使用
 """
 
 from __future__ import annotations
 
+import json
 import os
 import wave
 
@@ -33,10 +36,10 @@ except ImportError:
 
 _H3_FPS = 24
 _AUDIO_EXTS = (".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma")
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff")
 
 
 def _align_frame_count(n: int) -> int:
-    """与 comfy_extras.nodes_minimax_h3.align_frame_count 一致：向上对齐 5+17*n。"""
     while n % 17 != 5:
         n += 1
     return n
@@ -49,6 +52,19 @@ def _list_input_audio_files() -> list[str]:
         if os.path.isdir(input_dir):
             for name in os.listdir(input_dir):
                 if name.lower().endswith(_AUDIO_EXTS):
+                    files.add(name)
+    except Exception:
+        pass
+    return sorted(files)
+
+
+def _list_input_image_files() -> list[str]:
+    files = set()
+    try:
+        input_dir = folder_paths.get_input_directory()
+        if os.path.isdir(input_dir):
+            for name in os.listdir(input_dir):
+                if name.lower().endswith(_IMAGE_EXTS):
                     files.add(name)
     except Exception:
         pass
@@ -69,7 +85,6 @@ def _get_audio_duration(audio_path: str) -> float | None:
                         return float(stream.duration * stream.time_base)
     except Exception:
         pass
-    # wav 回退
     try:
         with wave.open(audio_path, "rb") as wf:
             return wf.getnframes() / float(wf.getframerate() or 1)
@@ -112,7 +127,6 @@ def _pick_prompt(raw_prompt: str, index: int, total: int) -> str:
 
 
 def _save_segment_images(images: torch.Tensor, prefix: str) -> list[str]:
-    """将 IMAGE batch [N,H,W,C] 拆分保存到 input 目录，返回文件名列表。"""
     if images is None:
         return []
     from PIL import Image
@@ -129,6 +143,56 @@ def _save_segment_images(images: torch.Tensor, prefix: str) -> list[str]:
         Image.fromarray(img_np).save(filepath)
         names.append(filename)
     return names
+
+
+def _compute_segments(duration: float, segment_seconds: int, start_seconds: int, max_segments: int) -> list[dict]:
+    segment_seconds = max(5.0, float(segment_seconds))
+    start_seconds = max(0.0, float(start_seconds))
+    max_segments = max(0, int(max_segments))
+
+    frames = _align_frame_count(max(5, round(segment_seconds * _H3_FPS)))
+    seg_duration = frames / _H3_FPS
+
+    if start_seconds >= duration:
+        return []
+
+    est_count = max(1, int((duration - start_seconds) // seg_duration))
+    if (duration - start_seconds) % seg_duration > 0.5:
+        est_count += 1
+    if max_segments > 0:
+        est_count = min(est_count, max_segments)
+
+    segments = []
+    t = start_seconds
+    index = 1
+    while t < duration - 0.25:
+        end_t = min(t + seg_duration, duration)
+        segments.append({
+            "index": index,
+            "start": round(t, 2),
+            "end": round(end_t, 2),
+            "start_label": _format_lrc_time(t),
+            "end_label": _format_lrc_time(end_t),
+            "frames": frames,
+        })
+        index += 1
+        if max_segments > 0 and index > max_segments:
+            break
+        t += seg_duration
+
+    return segments
+
+
+def _parse_segment_config(raw: str) -> list[dict] | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return None
 
 
 class QIBOMusicAutoSplitNode:
@@ -168,6 +232,11 @@ class QIBOMusicAutoSplitNode:
                 "ref_images": ("IMAGE", {
                     "tooltip": "每段参考图（IMAGE batch），按段顺序对应。第 N 张图作为第 N 段的角色形象参考",
                 }),
+                "segment_config": ("STRING", {
+                    "multiline": True,
+                    "default": "",
+                    "tooltip": "前端分段编辑器生成的 JSON，每段含 prompt/image/ref_image。优先于 prompt/images/ref_images",
+                }),
             },
         }
 
@@ -181,7 +250,7 @@ class QIBOMusicAutoSplitNode:
     FUNCTION = "run"
     CATEGORY = "QIBO/H3"
 
-    def run(self, audio_file, audio_path, segment_seconds, start_seconds, max_segments, prompt, images=None, ref_images=None):
+    def run(self, audio_file, audio_path, segment_seconds, start_seconds, max_segments, prompt, images=None, ref_images=None, segment_config=""):
         path, err = _resolve_audio_path(audio_file, audio_path)
         if path is None:
             raise ValueError(err)
@@ -207,11 +276,17 @@ class QIBOMusicAutoSplitNode:
         if max_segments > 0:
             est_count = min(est_count, max_segments)
 
+        seg_cfg = _parse_segment_config(segment_config)
+
         entries = []
         t = start_seconds
         index = 1
         while t < duration - 0.25:
-            text = _pick_prompt(prompt, index, est_count)
+            if seg_cfg and index <= len(seg_cfg):
+                cfg_item = seg_cfg[index - 1] if isinstance(seg_cfg[index - 1], dict) else {}
+                text = cfg_item.get("prompt", "") or _pick_prompt(prompt, index, est_count)
+            else:
+                text = _pick_prompt(prompt, index, est_count)
             entries.append((t, text))
             index += 1
             if max_segments > 0 and index > max_segments:
@@ -227,12 +302,31 @@ class QIBOMusicAutoSplitNode:
         if ref_images is not None:
             ref_names = _save_segment_images(ref_images, "qibo_seg_ref")
 
+        input_dir = folder_paths.get_input_directory()
         for i, (st, text) in enumerate(entries):
             seg_num = i + 1
-            if seg_num <= len(img_names):
-                lrc_lines.append(f"@@img:{seg_num}={img_names[seg_num - 1]}")
-            if seg_num <= len(ref_names):
-                lrc_lines.append(f"@@ref:{seg_num}={ref_names[seg_num - 1]}")
+
+            img_file = ""
+            ref_file = ""
+
+            if seg_cfg and seg_num <= len(seg_cfg):
+                cfg_item = seg_cfg[seg_num - 1] if isinstance(seg_cfg[seg_num - 1], dict) else {}
+                img_file = cfg_item.get("image", "") or ""
+                ref_file = cfg_item.get("ref_image", "") or ""
+
+            if not img_file and seg_num <= len(img_names):
+                img_file = img_names[seg_num - 1]
+            if not ref_file and seg_num <= len(ref_names):
+                ref_file = ref_names[seg_num - 1]
+
+            if img_file:
+                full_path = os.path.join(input_dir, img_file)
+                if os.path.isfile(full_path):
+                    lrc_lines.append(f"@@img:{seg_num}={img_file}")
+            if ref_file:
+                full_path = os.path.join(input_dir, ref_file)
+                if os.path.isfile(full_path):
+                    lrc_lines.append(f"@@ref:{seg_num}={ref_file}")
 
         subtitle_text = "\n".join(lrc_lines)
 
@@ -242,10 +336,17 @@ class QIBOMusicAutoSplitNode:
             f"共 {len(entries)} 段 × {seg_duration:.2f}s（{frames} 帧/段，H3 5+17n 对齐），"
             f"覆盖至 {min(last_covered, duration):.1f}s"
         ]
+        if seg_cfg:
+            cfg_img_count = sum(1 for item in seg_cfg if isinstance(item, dict) and item.get("image"))
+            cfg_ref_count = sum(1 for item in seg_cfg if isinstance(item, dict) and item.get("ref_image"))
+            if cfg_img_count:
+                status_parts.append(f"段配置画面图 {cfg_img_count} 张")
+            if cfg_ref_count:
+                status_parts.append(f"段配置参考图 {cfg_ref_count} 张")
         if img_names:
-            status_parts.append(f"段画面图片 {len(img_names)} 张")
+            status_parts.append(f"batch 画面图片 {len(img_names)} 张")
         if ref_names:
-            status_parts.append(f"段参考图 {len(ref_names)} 张")
+            status_parts.append(f"batch 参考图 {len(ref_names)} 张")
 
         return (subtitle_text, path, "；".join(status_parts))
 
@@ -258,6 +359,34 @@ def register_server_routes():
     @routes.get("/qibo/music_audio_list")
     async def music_audio_list(request):
         files = _list_input_audio_files()
+        return web.json_response({"files": files})
+
+    @routes.get("/qibo/music_segments")
+    async def music_segments(request):
+        audio_file = request.query.get("audio_file", "")
+        audio_path = request.query.get("audio_path", "")
+        segment_seconds = int(request.query.get("segment_seconds", "10"))
+        start_seconds = int(request.query.get("start_seconds", "0"))
+        max_segments = int(request.query.get("max_segments", "0"))
+
+        path, err = _resolve_audio_path(audio_file, audio_path)
+        if path is None:
+            return web.json_response({"error": err}, status=400)
+
+        duration = _get_audio_duration(path)
+        if duration is None or duration <= 0:
+            return web.json_response({"error": f"无法读取音频时长：{path}"}, status=400)
+
+        segments = _compute_segments(duration, segment_seconds, start_seconds, max_segments)
+        return web.json_response({
+            "duration": round(duration, 2),
+            "segments": segments,
+            "count": len(segments),
+        })
+
+    @routes.get("/qibo/input_image_list")
+    async def input_image_list(request):
+        files = _list_input_image_files()
         return web.json_response({"files": files})
 
 
