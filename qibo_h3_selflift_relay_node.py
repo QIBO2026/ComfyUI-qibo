@@ -914,15 +914,20 @@ class QBH3ArchiveManager:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {}}
+        return {"required": {}, "optional": {
+            "archive_dir": ("STRING", {"default": "",
+                                       "tooltip": "存档目录：留空=output/qibo_h3；可填绝对路径或 output 下的相对路径；"
+                                                  "面板里可直接浏览切换（会回写到本框并随工作流保存）"}),
+        }}
 
     RETURN_TYPES = ()
     FUNCTION = "noop"
     CATEGORY = _CATEGORY
     OUTPUT_NODE = True
     DESCRIPTION = (
-        "QIBO H3 存档管理器：点按钮打开管理面板——查看/删除存档（支持多选）、"
-        "选择哪个存档用于二采。存档目录：output/qibo_h3/。"
+        "QIBO H3 存档管理器：点按钮打开管理面板——浏览/切换任意存档目录、"
+        "查看/删除存档（支持多选）、选择哪个存档用于二采。"
+        "默认目录 output/qibo_h3/，可在 archive_dir 或面板目录栏改成别的目录。"
     )
 
     def noop(self):
