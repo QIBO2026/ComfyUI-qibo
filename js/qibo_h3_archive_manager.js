@@ -236,7 +236,11 @@ export function openArchiveManager(node) {
         setStatus(`✅ 已把 ${n} 个加载节点切换到存档「${target}」，直接排队即可二采`);
     }
 
-    $("#qam-refresh").onclick = reload;
+    $("#qam-refresh").onclick = () => {
+        const typed = pathEl.value.trim();
+        if (typed && typed !== currentDir) navigate(typed);
+        else reload();
+    };
     $("#qam-close").onclick = () => overlay.remove();
     overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
 
